@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
@@ -159,6 +160,9 @@ class Agent:
                     "passages": [passage.model_dump() for passage in passages],
                 },
             )
+            fenced_json = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", content, re.DOTALL | re.IGNORECASE)
+            if fenced_json is not None:
+                content = fenced_json.group(1)
             result = json.loads(content)
         except Exception as exc:
             raise AgentError("The retrieved evidence could not be assessed safely.") from exc

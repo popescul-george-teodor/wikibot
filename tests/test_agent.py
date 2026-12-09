@@ -23,6 +23,8 @@ class FakeProvider:
         self.fail_embeddings = False
         self.fail_chat = False
         self.malformed_assessment = False
+        self.assessment_response: str | None = None
+        self.assessment_fence: str | None = None
 
     async def embed(self, inputs: str | Sequence[str]) -> list[list[float]]:
         if self.fail_embeddings:
@@ -40,11 +42,15 @@ class FakeProvider:
             query = self.search_queries.pop(0) if len(self.search_queries) > 1 else self.search_queries[0]
             content = query
         elif system.startswith("Assess whether"):
-            if self.malformed_assessment:
+            if self.assessment_response is not None:
+                content = self.assessment_response
+            elif self.malformed_assessment:
                 content = "not-json"
             else:
                 sufficient = self.assessments.pop(0) if len(self.assessments) > 1 else self.assessments[0]
                 content = json.dumps({"sufficient": sufficient})
+                if self.assessment_fence is not None:
+                    content = f"```{self.assessment_fence}\n{content}\n```"
         else:
             self.answer_number += 1
             content = f"Grounded answer {self.answer_number}."
@@ -135,6 +141,60 @@ async def test_insufficient_passage_coverage_falls_back_to_wikipedia(tmp_path) -
     assert answer.startswith("Grounded answer 1.")
     assert len(requests) == 2
     assert provider.assessments == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sufficient", "fence", "expected_wikipedia_requests"),
+    [(True, "json", 0), (False, "", 2)],
+)
+async def test_fenced_assessments_preserve_cache_decisions(
+    tmp_path, sufficient: bool, fence: str, expected_wikipedia_requests: int
+) -> None:
+    provider = FakeProvider()
+    provider.assessments = [sufficient]
+    provider.assessment_fence = fence
+    store = EmbeddingStore(tmp_path / "store.json", provider)
+    await store.upsert(title="Moon", url="https://en.wikipedia.org/wiki/Moon", content="A natural satellite.")
+    transport, requests = _wikipedia_transport()
+
+    async with httpx.AsyncClient(transport=transport) as wikipedia_client:
+        server = create_mcp_server(_settings(), store=store, wikipedia_http_client=wikipedia_client)
+        async with Client(server) as mcp_client:
+            agent = Agent(provider, mcp_client)
+            answer = await agent.ask("Tell me about the Moon")
+
+    assert answer.startswith("Grounded answer 1.")
+    assert len(requests) == expected_wikipedia_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "assessment_response",
+    [
+        "```json\n{\"sufficient\": true}\n",
+        "Assessment: ```json\n{\"sufficient\": true}\n```",
+        "```json\n{\"sufficient\": true}\n```\n```json\n{\"sufficient\": false}\n```",
+        "```json\n{\"sufficient\": \"true\"}\n```",
+    ],
+)
+async def test_ambiguous_fenced_assessment_outputs_fail_safely(tmp_path, assessment_response: str) -> None:
+    provider = FakeProvider()
+    provider.assessment_response = assessment_response
+    store = EmbeddingStore(tmp_path / "store.json", provider)
+    await store.upsert(title="Moon", url="https://en.wikipedia.org/wiki/Moon", content="A natural satellite.")
+    transport, requests = _wikipedia_transport()
+
+    async with httpx.AsyncClient(transport=transport) as wikipedia_client:
+        server = create_mcp_server(_settings(), store=store, wikipedia_http_client=wikipedia_client)
+        async with Client(server) as mcp_client:
+            agent = Agent(provider, mcp_client)
+            with pytest.raises(AgentError, match="evidence"):
+                await agent.ask("Tell me about the Moon")
+
+    assert requests == []
+    assert provider.answer_number == 0
+    assert agent.conversation_history == []
 
 
 @pytest.mark.asyncio
